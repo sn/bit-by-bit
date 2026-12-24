@@ -117,6 +117,20 @@ test.case("open migrates an older runs table", fn() {
     state.close(state.open(dir))   # a second open must not try to add the columns again
 })
 
+test.case("open adds remote sizes to an older files table", fn() {
+    dir = fs.join(fs.temp_dir(), "old-files-state")
+    fs.mkdir(dir)
+    old = sql.open(fs.join(dir, "state.db"))
+    sql.exec(old, "create table files (job text not null, path text not null, size integer not null, mtime integer not null, sha256 text not null, kind text not null, primary key (job, path))")
+    sql.exec(old, "insert into files values ('home', '/a', 5, 10, 'hash', 'file')")
+    sql.close(old)
+    db = state.open(dir)
+    test.eq(state.remote_sizes(db, "home")["/a"].remote_size, null)
+    state.put_file(db, "home", { path: "/a", size: 5, remote_size: 65, mtime: 10, sha256: "hash", kind: "file" })
+    test.eq(state.remote_sizes(db, "home")["/a"].remote_size, 65)
+    state.close(db)
+})
+
 test.case("a running run's progress is visible before it finishes", fn() {
     db = fresh()
     state.start_run(db, "home", "r1", 100)

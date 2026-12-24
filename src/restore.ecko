@@ -1,11 +1,13 @@
 import std.fs
 import std.io
 import std.encoding
+import std.uuid
 import "./s3.ecko"
 import "./sync.ecko"
 import "./scanner.ecko"
 import "./util.ecko"
 import "./digest.ecko"
+import "./encryption.ecko"
 
 fn wanted(path, sub) = sub == null or path == sub or starts_with(path, sub + "/")
 
@@ -118,7 +120,7 @@ fn set_owner(path, owner) {
 
 # Download one file. A symlink is not created here but returned as
 # { status: "link", item, target } for restore to create after every file.
-fn restore_file(c, item, to, overwrite, chown) {
+fn restore_file(c, job, item, to, overwrite, chown) {
     no = refusal(item, to, overwrite)
     if no != null { return no }
     target = to + item.path
@@ -130,11 +132,13 @@ fn restore_file(c, item, to, overwrite, chown) {
     }
     dir = fs.dirname(target)
     unless fs.exists(dir) { fs.mkdir(dir) }
-    partial = target + ".bbb-partial"
+    # Unique and exclusively created in the destination directory: an existing
+    # `.bbb-partial` file belongs to the user, not to this restore.
+    partial = target + ".bbb-partial-" + uuid.v7()
     try {
-        out = fs.open(partial, "w")
+        out = fs.open(partial, "x")
         # Closed even when a write fails, so a full disk doesn't leak a handle per file.
-        try { for piece in got.body { io.write(out, piece) } } finally { io.close(out) }
+        try { encryption.write_plain_download(got, out, job) } finally { io.close(out) }
         if has(meta, "sha256") and not digest.matches(partial, meta.sha256) {
             fs.remove(partial)
             return { status: "failed", message: "{target}: checksum mismatch, download discarded" }
@@ -224,7 +228,7 @@ export fn restore(c, job, opts) {
     # Noted before anything is written: these are the folders to leave alone.
     existed = util.index_by(filter(folders, fn(d) fs.exists(opts.to + d.path, follow: false)), fn(d) d.path)
     chown = get(opts, "chown") ?? as_root()
-    first_pass = util.pool(items, concurrency(opts), fn(item) guarded(item.path, fn() restore_file(c, item, opts.to, opts.overwrite, chown)))
+    first_pass = util.pool(items, concurrency(opts), fn(item) guarded(item.path, fn() restore_file(c, job, item, opts.to, opts.overwrite, chown)))
     links = map(filter(first_pass, fn(r) r.status == "link"), fn(l) guarded(l.item.path, fn() restore_link(l, opts.to, opts.overwrite)))
     mut restored = 0
     mut skipped = []

@@ -82,7 +82,7 @@ fn handle(req) {
     # The position in the log comes from the same atomic update that adds this
     # request, so a concurrent request can't slip in between.
     arrived = len(cell_update(log_, fn(l) push(l, req.method + " " + key)))
-    d = find(cell_get(delays), fn(x) contains(key, x.key_contains))
+    d = find(cell_get(delays), fn(x) (x.method == null or x.method == req.method) and contains(key, x.key_contains))
     if d != null {
         sleep(d.ms)
         cell_update(overlaps, fn(o) push(o, len(cell_get(log_)) - arrived))
@@ -160,7 +160,9 @@ fn handle(req) {
         "HEAD" => {
             o = get(cell_get(objects), key)
             if o == null { return http.response(404, "") }
-            http.response(200, "", headers: meta_headers(o.meta))
+            # The HTTP layer suppresses the body for HEAD but retains its
+            # length, as S3 does. An explicit empty body would report zero.
+            http.response(200, o.body, headers: meta_headers(o.meta))
         }
         "DELETE" => {
             if has(params, "uploadId") {
@@ -217,9 +219,9 @@ export fn reset() {
 export fn fail_next(method, key_contains, status, code, times) =
     cell_update(faults, fn(f) push(f, { method: method, key_contains: key_contains, status: status, code: code, times: times }))
 
-## Hold every request whose key contains `key_contains` for `ms` before
-## answering it, like a large upload on a slow link.
-export fn delay(key_contains, ms) = cell_update(delays, fn(d) push(d, { key_contains: key_contains, ms: ms }))
+## Hold matching requests for `ms`, like a slow link. `method` optionally limits
+## the delay to one HTTP method; by default every method matching the key waits.
+export fn delay(key_contains, ms, method = null) = cell_update(delays, fn(d) push(d, { key_contains: key_contains, ms: ms, method: method }))
 ## For each delayed request, the number of other requests that arrived while it was held.
 export fn overlaps_() = cell_get(overlaps)
 

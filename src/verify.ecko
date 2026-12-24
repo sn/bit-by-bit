@@ -6,6 +6,7 @@ import "./state.ecko"
 import "./sync.ecko"
 import "./scanner.ecko"
 import "./digest.ecko"
+import "./encryption.ecko"
 import "./util.ecko"
 
 # Files sampled for a download are at most this big. Larger files are checked
@@ -20,10 +21,14 @@ fn check_content(c, job, row) {
     try {
         got = s3.get_stream(c, sync.current_key(job, row.path))
         out = fs.open(tmp, "w")
-        try { for piece in got.body { io.write(out, piece) } } finally { io.close(out) }
+        try { encryption.write_plain_download(got, out, job) } finally { io.close(out) }
         if digest.matches(tmp, row.sha256) { null } else { "{row.path}: the copy in the bucket doesn't match its fingerprint" }
     } catch (e) {
-        unless get(e, "kind") == "s3_not_found" { error(e) }
+        kind = get(e, "kind")
+        if kind == "encryption" or kind == "crypto" {
+            return "{row.path}: can't decrypt the copy in the bucket: {get(e, "message") ?? e}"
+        }
+        unless kind == "s3_not_found" { error(e) }
         "{row.path}: missing from the bucket"
     } finally {
         if fs.exists(tmp) { fs.remove(tmp) }
@@ -34,8 +39,9 @@ fn check_content(c, job, row) {
 ## every indexed file and link must be there at its indexed size, and the
 ## newest folder list must match the last one uploaded. `sample` files, picked
 ## at random, are also downloaded and checked against their fingerprints.
-## What is missing or wrong is removed from the index, so the next run
-## uploads it again (if it is still on this machine).
+## What is missing or wrong stays indexed and is marked for re-upload, so the
+## next run uploads it again if it is still on this machine. Keeping the rows
+## also means another check before that run still reports the same problems.
 ## opts: { sample: Int, concurrency: Int, should_stop: fn() Bool }
 ## Returns { status: "ok" | "failed", checked, sampled, extra, repaired,
 ##           problems: [String] (the first MAX_PROBLEMS), problem_count }.
@@ -44,6 +50,7 @@ fn check_content(c, job, row) {
 ## problems. Raises when the bucket can't be read, or when stopped.
 export fn verify(c, job, db, opts) {
     index = state.index(db, job.name)
+    indexed_sizes = state.remote_sizes(db, job.name)
     vprefix = job.prefix + "/_versions/"
     fprefix = job.prefix + "/_folders/"
     mut remote = {}
@@ -61,14 +68,17 @@ export fn verify(c, job, db, opts) {
         if size == null {
             found = push(found, "{path}: missing from the bucket")
             bad = push(bad, path)
-        } else if size != row.size {
-            found = push(found, "{path}: {size} bytes in the bucket, {row.size} when it was backed up")
-            bad = push(bad, path)
+        } else {
+            expected_size = get(get(indexed_sizes, path), "remote_size") ?? row.size
+            if size != expected_size {
+                found = push(found, "{path}: {size} bytes in the bucket, {expected_size} when it was backed up")
+                bad = push(bad, path)
+            }
         }
     }
     extra = len(filter(keys(remote), fn(p) not has(index, p)))
 
-    fine = filter(values(index), fn(r) r.kind == "file" and r.size <= SAMPLE_MAX_BYTES and get(remote, r.path) == r.size)
+    fine = filter(values(index), fn(r) r.kind == "file" and r.size <= SAMPLE_MAX_BYTES and get(remote, r.path) == (get(get(indexed_sizes, r.path), "remote_size") ?? r.size))
     picked = take(random.shuffle(fine), opts.sample)
     checked = util.pool(picked, opts.concurrency, fn(r) if opts.should_stop() { { path: r.path, stopped: true } } else { { path: r.path, problem: check_content(c, job, r) } })
     if any(checked, fn(x) get(x, "stopped") == true) { error({ kind: "stopped", message: "stopped before finishing (shutdown requested)" }) }
@@ -79,7 +89,9 @@ export fn verify(c, job, db, opts) {
         }
     }
 
-    # The folder list: an empty one in the index makes the next run upload it.
+    # Keep the expected folder rows too, so a repeated check cannot turn a
+    # missing or different list into a false pass. A repair marker forces the
+    # next run to upload it even when a new scan is unchanged.
     mut folders_bad = false
     want = state.dirs(db, job.name)
     if len(want) > 0 {
@@ -93,8 +105,9 @@ export fn verify(c, job, db, opts) {
         }
     }
 
-    if len(bad) > 0 { state.remove_files(db, job.name, bad) }
-    if folders_bad { state.replace_dirs(db, job.name, []) }
+    # Mark rather than remove: pending repairs remain visible to later checks.
+    if len(bad) > 0 { state.mark_for_repair(db, job.name, bad) }
+    if folders_bad { state.mark_folder_for_repair(db, job.name) }
     totals = sync.add_problems({ problems: [], problem_count: 0 }, found)
     merge(totals, {
         status: if totals.problem_count > 0 { "failed" } else { "ok" },

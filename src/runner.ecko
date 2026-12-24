@@ -79,8 +79,17 @@ fn run_locked(cfg, job, db, opts, run_id, log_, now) {
 }
 
 ## Rebuild a job's index from the bucket: list current objects and read their
-## metadata. Returns the number of rows written.
+## metadata. Holds the job lock so a concurrent backup cannot commit rows that
+## this whole-index replacement would then erase. Returns rows written.
 export fn rebuild_state(cfg, job, db) {
+    lp = job_lock_path(cfg, job)
+    unless lock.acquire(lp) {
+        error({ kind: "job_busy", message: "another run of this job is in progress" })
+    }
+    try { rebuild_state_locked(cfg, job, db) } finally { lock.release(lp) }
+}
+
+fn rebuild_state_locked(cfg, job, db) {
     client = make_client(cfg, job)
     vprefix = job.prefix + "/_versions/"
     # Another job may share the prefix; its files are not this job's.
@@ -95,7 +104,7 @@ export fn rebuild_state(cfg, job, db) {
         if meta == null { null } else if has(meta, "symlink") {
             { path: path, size: 0, mtime: 0, sha256: planner.link_sha(encoding.url_decode(meta.symlink)), kind: "symlink" }
         } else {
-            { path: path, size: o.size, mtime: int(get(meta, "mtime") ?? "0"), sha256: get(meta, "sha256") ?? "", kind: "file", mode: get(meta, "mode"), owner: get(meta, "owner") }
+            { path: path, size: int(get(meta, "plaintext_size") ?? string(o.size)), remote_size: o.size, mtime: int(get(meta, "mtime") ?? "0"), sha256: get(meta, "sha256") ?? "", kind: "file", mode: get(meta, "mode"), owner: get(meta, "owner") }
         }
     })
     rows = filter(found, fn(r) r != null)

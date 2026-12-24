@@ -2,15 +2,17 @@ import std.json
 import std.fs
 import std.os
 import std.re
+import std.hash
 import "./duration.ecko"
 import "./scanner.ecko"
 
-let TOP_KEYS = ["state_dir", "log", "destinations", "jobs", "retry", "concurrency", "multipart_threshold", "multipart_part_size", "dashboard"]
+let TOP_KEYS = ["state_dir", "log", "destinations", "jobs", "retry", "concurrency", "multipart_threshold", "multipart_part_size", "dashboard", "encryption"]
 let DASHBOARD_KEYS = ["listen", "allow_remote"]
 let LOOPBACK = ["127.0.0.1", "localhost", "::1"]
 let LOG_KEYS = ["level", "file"]
 let DEST_KEYS = ["provider", "endpoint", "region", "bucket", "credentials_file", "server_side_encryption", "path_style", "allow_insecure"]
 let JOB_KEYS = ["name", "destination", "prefix", "paths", "exclude", "schedule", "keep_versions_days", "follow_symlinks", "verify"]
+let ENCRYPTION_KEYS = ["enabled", "key"]
 let VERIFY_KEYS = ["every", "sample"]
 # Under a job's prefix, these hold version copies and folder lists.
 let RESERVED = ["/_versions", "/_folders"]
@@ -72,6 +74,29 @@ export fn validate(raw) {
         return { config: null, errors: ["$: config must be a JSON object"], warnings: [] }
     }
     unknown_keys(raw, TOP_KEYS, "$")
+
+    # One client-side encryption policy for every job. When disabled, retain
+    # the key so older encrypted copies can still be restored.
+    encryption_raw = opt(raw, "encryption", null)
+    mut encryption = null
+    if encryption_raw != null {
+        if not is_map(encryption_raw) {
+            err("$.encryption", "must be an object")
+        } else {
+            unknown_keys(encryption_raw, ENCRYPTION_KEYS, "$.encryption")
+            key_text = want_string(encryption_raw, "key", "$.encryption", true)
+            valid_key = key_text != null and re.test(r"^[0-9a-fA-F]{64}$", key_text)
+            if key_text != null and not valid_key {
+                err("$.encryption.key", "must be 64 hexadecimal characters (32 bytes)")
+            }
+            normalized_key = if valid_key { lower(key_text) } else { null }
+            encryption = {
+                enabled: want_bool(encryption_raw, "enabled", "$.encryption", true),
+                key: if normalized_key == null { null } else { secret(normalized_key) },
+                key_id: if normalized_key == null { null } else { hash.sha256(normalized_key)[..16] },
+            }
+        }
+    }
 
     # log
     log_raw = opt(raw, "log", {})
@@ -244,6 +269,7 @@ export fn validate(raw) {
                 keep_versions_days: want_int(j, "keep_versions_days", p, 30, 0, 36500),
                 follow_symlinks: want_bool(j, "follow_symlinks", p, false),
                 verify: verify,
+                encryption: encryption,
             })
         }
         # Jobs on one destination may share a prefix: every key is the prefix
@@ -308,6 +334,7 @@ export fn validate(raw) {
         multipart_threshold: threshold,
         multipart_part_size: part_size,
         dashboard: dashboard,
+        encryption: encryption,
     }
     { config: config, errors: errors, warnings: warnings }
 }

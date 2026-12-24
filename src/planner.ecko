@@ -54,6 +54,10 @@ export fn plan(scan, index) {
         prev = get(index, e.path)
         if prev == null {
             actions = push(actions, { op: "upload", path: e.path, entry: e, prev: null })
+        } else if get(prev, "needs_repair") == true {
+            # Verification found this object missing or damaged. Re-upload even
+            # when local size and mtime still match the index.
+            actions = push(actions, { op: "replace", path: e.path, entry: e, prev: prev })
         } else if prev.kind != e.kind {
             actions = push(actions, { op: "replace", path: e.path, entry: e, prev: prev })
         } else if e.kind == "symlink" {

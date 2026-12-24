@@ -5,11 +5,15 @@ import std.time
 import "./util.ecko"
 
 let SCHEMA = [
-    "create table if not exists files (job text not null, path text not null, size integer not null, mtime integer not null, sha256 text not null, kind text not null, primary key (job, path))",
+    "create table if not exists files (job text not null, path text not null, size integer not null, remote_size integer, mtime integer not null, sha256 text not null, kind text not null, primary key (job, path))",
     "create table if not exists runs (id text primary key, job text not null, started_at integer not null, finished_at integer, status text not null, uploaded integer not null default 0, replaced integer not null default 0, deleted integer not null default 0, touched integer not null default 0, pruned integer not null default 0, problems integer not null default 0, bytes integer not null default 0, error text, problem_list text)",
     "create index if not exists runs_job_started on runs (job, started_at)",
     "create table if not exists multipart (job text not null, key text not null, upload_id text not null, primary key (job, key, upload_id))",
     "create table if not exists targets (job text primary key, fingerprint text not null)",
+    # Indexed paths that verification found damaged. They stay in `files` so
+    # repeated checks still fail; a successful put_file clears the marker.
+    # The empty path is the folder-list marker.
+    "create table if not exists repairs (job text not null, path text not null, primary key (job, path))",
     "create table if not exists dirs (job text not null, path text not null, mode text, owner text, mtime integer, primary key (job, path))",
     "create table if not exists verifies (id integer primary key autoincrement, job text not null, started_at integer not null, finished_at integer not null, status text not null, checked integer not null default 0, sampled integer not null default 0, extra integer not null default 0, problems integer not null default 0, problem_list text, error text)",
     "create index if not exists verifies_job_started on verifies (job, started_at)",
@@ -29,7 +33,7 @@ export fn open(state_dir) {
 # an existing table alone, so older databases get them here.
 let ADDED_COLUMNS = [
     ["runs", "planned", "integer"], ["runs", "done", "integer not null default 0"], ["files", "mode", "text"], ["files", "owner", "text"],
-    ["runs", "planned_at", "integer"], ["runs", "progress_at", "integer"],
+    ["runs", "planned_at", "integer"], ["runs", "progress_at", "integer"], ["files", "remote_size", "integer"],
 ]
 
 fn migrate(db) {
@@ -50,9 +54,26 @@ export fn close(db) = sql.close(db)
 export fn index(db, job) = util.index_by(sql.query(db, "select path, size, mtime, sha256, kind, mode, owner from files where job = ? order by path", [job]), fn(r) r.path)
 
 ## Insert or replace one index row. row: { path, size, mtime, sha256, kind, mode?, owner? }.
-export fn put_file(db, job, row) =
-    sql.exec(db, "insert or replace into files (job, path, size, mtime, sha256, kind, mode, owner) values (?, ?, ?, ?, ?, ?, ?, ?)",
-        [job, row.path, row.size, row.mtime, row.sha256, row.kind, get(row, "mode"), get(row, "owner")])
+export fn put_file(db, job, row) {
+    sql.exec(db, "insert or replace into files (job, path, size, remote_size, mtime, sha256, kind, mode, owner) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [job, row.path, row.size, get(row, "remote_size") ?? row.size, row.mtime, row.sha256, row.kind, get(row, "mode"), get(row, "owner")])
+    sql.exec(db, "delete from repairs where job = ? and path = ?", [job, row.path])
+}
+
+## Ciphertext sizes keyed by local path. Null for rows written before this was
+## recorded; callers use the plaintext size as the unencrypted fallback.
+export fn remote_sizes(db, job) = util.index_by(sql.query(db, "select path, remote_size from files where job = ?", [job]), fn(r) r.path)
+
+## Paths marked for re-upload by verification, plus "" for its folder list.
+export fn repair_paths(db, job) = map(sql.query(db, "select path from repairs where job = ? order by path", [job]), fn(r) r.path)
+
+## Keep damaged rows indexed but force their next planned action to re-upload.
+export fn mark_for_repair(db, job, paths) = sql.transaction(db, fn(tx) {
+    for path in paths { sql.exec(tx, "insert or ignore into repairs (job, path) values (?, ?)", [job, path]) }
+})
+
+## Force the next run to upload a fresh folder list.
+export fn mark_folder_for_repair(db, job) = sql.exec(db, "insert or ignore into repairs (job, path) values (?, '')", [job])
 
 ## Record files' modes and owners without other changes, in one transaction:
 ## rows [{ path, mode, owner }]; a null leaves that attribute as it was.
@@ -62,7 +83,10 @@ export fn set_attrs(db, job, rows) = sql.transaction(db, fn(tx) {
     }
 })
 
-export fn remove_file(db, job, path) = sql.exec(db, "delete from files where job = ? and path = ?", [job, path])
+export fn remove_file(db, job, path) {
+    sql.exec(db, "delete from files where job = ? and path = ?", [job, path])
+    sql.exec(db, "delete from repairs where job = ? and path = ?", [job, path])
+}
 
 ## Remove several files from the index in one transaction.
 export fn remove_files(db, job, paths) = sql.transaction(db, fn(tx) {
@@ -76,6 +100,7 @@ export fn touch_file(db, job, path, mtime, mode = null, owner = null) =
 ## Replace a job's whole index (used by --rebuild-state).
 export fn replace_index(db, job, rows) = sql.transaction(db, fn(tx) {
     sql.exec(tx, "delete from files where job = ?", [job])
+    sql.exec(tx, "delete from repairs where job = ?", [job])
     for r in rows { put_file(tx, job, r) }
 })
 
@@ -89,6 +114,7 @@ export fn dirs(db, job) = sql.query(db, "select path, mode, owner, mtime from di
 export fn replace_dirs(db, job, rows) = sql.transaction(db, fn(tx) {
     sql.exec(tx, "delete from dirs where job = ?", [job])
     for r in rows { sql.exec(tx, "insert into dirs (job, path, mode, owner, mtime) values (?, ?, ?, ?, ?)", [job, r.path, r.mode, r.owner, r.mtime]) }
+    sql.exec(tx, "delete from repairs where job = ? and path = ''", [job])
 })
 
 # ---- destination fingerprint ----------------------------------------------------

@@ -1,0 +1,141 @@
+import std.fs
+import std.io
+import std.hash
+import std.encoding
+import std.str
+
+# Client-side file encryption. A file is one or more independently framed
+# parts (one for a plain PUT, several for multipart). Each part contains
+# 1 MiB plaintext chunks sealed with ChaCha20-Poly1305. The AAD binds every
+# chunk to its position and to the plaintext SHA-256 stored in metadata.
+let MAGIC = "BBBENC1\n"
+let VERSION = "chacha20poly1305-1"
+let CHUNK_SIZE = 1048576
+let FRAME_DIGITS = 10
+let MAX_SEAL_OVERHEAD = 64
+
+export fn enabled(job) = get(job, "encryption") != null and job.encryption.enabled
+
+export fn key_id(job) = if get(job, "encryption") == null { null } else { job.encryption.key_id }
+
+## Object metadata added to encrypted uploads. Plaintext size and hash remain
+## available for restore and index rebuilding; S3 sees only ciphertext bytes.
+export fn metadata(job, plaintext_size, parts) = if enabled(job) {
+    { encrypted: VERSION, key_id: key_id(job), parts: string(parts), plaintext_size: string(plaintext_size) }
+} else {
+    {}
+}
+
+fn key_bytes(job) {
+    if get(job, "encryption") == null {
+        error({ kind: "encryption", message: "this object is encrypted, but the configuration has no encryption key" })
+    }
+    encoding.hex_decode(reveal(job.encryption.key))
+}
+
+fn pad(n, width) = str.pad_start(string(n), width, "0")
+
+fn aad(meta_sha, kid, part, parts, part_size, chunk, chunks) =
+    join(["bit-by-bit", VERSION, meta_sha, kid, string(part), string(parts), string(part_size), string(chunk), string(chunks)], ":")
+
+fn chunk_count(size) = max([1, int((size + CHUNK_SIZE - 1) / CHUNK_SIZE)])
+
+## Encrypt one plaintext range to a temporary file. The returned file can be
+## reopened for every S3 retry, so ciphertext never has to fit in memory.
+## `expected_sha` is this range's plaintext hash; `meta_sha` is the whole
+## file's hash and is authenticated in every chunk.
+export fn encrypt_range(path, first, length, expected_sha, meta_sha, part, parts, job) {
+    tmp = fs.temp_file()
+    raw = fs.open(path)
+    io.seek(raw, first)
+    input = io.limit(raw, length)
+    out = fs.open(tmp, "w")
+    key = key_bytes(job)
+    kid = key_id(job)
+    chunks = chunk_count(length)
+    mut plain_hash = hash.hasher("sha256")
+    mut cipher_hash = hash.hasher("sha256")
+    mut written = 0
+    mut completed = false
+    try {
+        header = MAGIC + pad(part, 8) + pad(length, 20)
+        io.write(out, header)
+        cipher_hash = hash.update(cipher_hash, header)
+        written = written + len(header)
+        for i in range(0, chunks) {
+            want = min([CHUNK_SIZE, length - i * CHUNK_SIZE])
+            data = if want == 0 { bytes("") } else { io.read_exact(input, want) }
+            plain_hash = hash.update(plain_hash, data)
+            sealed = hash.encrypt(key, data, aad: aad(meta_sha, kid, part, parts, length, i, chunks))
+            prefix = pad(len(sealed), FRAME_DIGITS)
+            io.write(out, prefix)
+            io.write(out, sealed)
+            cipher_hash = hash.update(cipher_hash, prefix)
+            cipher_hash = hash.update(cipher_hash, sealed)
+            written = written + len(prefix) + len(sealed)
+        }
+        unless hash.finish(plain_hash) == expected_sha {
+            error({ kind: "changed", message: "{path}: changed while it was being encrypted" })
+        }
+        completed = true
+        { path: tmp, size: written, sha256: hash.finish(cipher_hash) }
+    } finally {
+        try { io.close(raw) } catch (e) { null }
+        try { io.close(out) } catch (e) { null }
+        if not completed and fs.exists(tmp) { fs.remove(tmp) }
+    }
+}
+
+fn malformed(message) = error({ kind: "encryption", message: message })
+
+## Decrypt a concatenation of framed parts from `input` into `out`.
+export fn decrypt_stream(input, out, job, meta) {
+    version = get(meta, "encrypted")
+    unless version == VERSION { malformed("unsupported encryption format: {version}") }
+    if get(job, "encryption") == null { key_bytes(job) }
+    kid = key_id(job)
+    unless get(meta, "key_id") == kid {
+        error({ kind: "encryption", message: "this object needs key '{get(meta, "key_id")}', but the configured key is '{kid}'" })
+    }
+    meta_sha = get(meta, "sha256") ?? ""
+    if meta_sha == "" { malformed("encrypted object has no plaintext fingerprint") }
+    parts = try { int(get(meta, "parts") ?? "1") } catch (e) { 0 }
+    if parts < 1 or parts > 10000 { malformed("invalid encrypted part count: {parts}") }
+    key = key_bytes(job)
+    for expected_part in range(1, parts + 1) {
+        magic = try { string(io.read_exact(input, len(MAGIC))) } catch (e) { malformed("truncated encrypted object header") }
+        if magic != MAGIC { malformed("not a bit-by-bit encrypted object") }
+        part = try { int(string(io.read_exact(input, 8))) } catch (e) { malformed("invalid encrypted part number") }
+        part_size = try { int(string(io.read_exact(input, 20))) } catch (e) { malformed("invalid encrypted part size") }
+        if part != expected_part { malformed("encrypted parts are missing or out of order") }
+        if part_size < 0 { malformed("negative encrypted part size") }
+        chunks = chunk_count(part_size)
+        for i in range(0, chunks) {
+            prefix = try { string(io.read_exact(input, FRAME_DIGITS)) } catch (e) { malformed("truncated encrypted chunk header") }
+            sealed_size = try { int(prefix) } catch (e) { malformed("invalid encrypted chunk length") }
+            if sealed_size < 16 or sealed_size > CHUNK_SIZE + MAX_SEAL_OVERHEAD {
+                malformed("invalid encrypted chunk length: {sealed_size}")
+            }
+            sealed = try { io.read_exact(input, sealed_size) } catch (e) { malformed("truncated encrypted chunk") }
+            data = hash.decrypt(key, sealed, aad: aad(meta_sha, kid, part, parts, part_size, i, chunks))
+            io.write(out, data)
+        }
+    }
+    unless io.read(input, 1) == null { malformed("trailing data after the encrypted file") }
+    null
+}
+
+## Write a downloaded object as plaintext, decrypting only when its metadata
+## marks it as encrypted. The response body is always closed.
+export fn write_plain_download(got, out, job) {
+    try {
+        if get(got.meta, "encrypted") == null {
+            for piece in got.body { io.write(out, piece) }
+        } else {
+            decrypt_stream(got.body, out, job, got.meta)
+        }
+    } finally {
+        io.close(got.body)
+    }
+    null
+}

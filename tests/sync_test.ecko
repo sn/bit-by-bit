@@ -86,6 +86,7 @@ test.case("mtime-only change is a touch", fn() {
     fs.write(fs.join(env.root, "a.txt"), "alpha")
     o = run(env)
     test.eq([o.touched, o.replaced, o.uploaded], [1, 0, 0])
+    test.eq(remote(env, "a.txt").meta["bbb-mtime"], string(fs.modified(fs.join(env.root, "a.txt"))))
     test.eq(versions(), [])
 })
 
@@ -164,6 +165,42 @@ test.case("crash between version copy and upload is repaired next run", fn() {
     test.ok(len(versions()) >= 1, "old content preserved")
 })
 
+test.case("an upload interrupted before indexing preserves its remote copy on retry", fn() {
+    env = setup()
+    path = env.root + "/a.txt"
+    first = ctx(env, {})
+    # The PUT finished, but the process stopped before `record` committed it.
+    sent = sync.execute(first, { op: "upload", path: path, entry: { kind: "file" }, prev: null })
+    test.eq(sent.op, "upload")
+    test.eq(state.index(env.db, "t"), {})
+    sleep(5)
+    fs.write(path, "alpha v2")
+    second = ctx(env, {})
+    o = sync.run(second)
+    test.eq(o.status, "ok")
+    test.eq(remote(env, "a.txt").body, bytes("alpha v2"))
+    test.eq(fake_s3.object(sync.version_key(env.job, second.run_ts, path)).body, bytes("alpha"))
+})
+
+test.case("an interrupted replacement followed by a local revert repairs current content", fn() {
+    env = setup()
+    run(env)
+    path = env.root + "/a.txt"
+    sleep(5)
+    fs.write(path, "bravo")
+    interrupted = ctx(env, {})
+    prev = state.index(env.db, "t")[path]
+    sent = sync.execute(interrupted, { op: "replace", path: path, entry: { kind: "file" }, prev: prev })
+    test.eq(sent.op, "replace")
+    test.eq(state.index(env.db, "t")[path].sha256, prev.sha256)
+
+    fs.write(path, "alpha")
+    fs.set_modified(path, fs.modified(path) + 5000)
+    o = run(env)
+    test.eq([o.status, o.replaced, o.touched], ["ok", 1, 0])
+    test.eq(remote(env, "a.txt").body, bytes("alpha"))
+})
+
 test.case("large files use multipart; stale uploads are aborted", fn() {
     env = setup()
     big = join(map(range(0, 3000), fn(i) "line {i}\n"), "")
@@ -181,7 +218,7 @@ test.case("a slow upload doesn't hold up the files after it", fn() {
     env = setup()
     fs.write(fs.join(env.root, "big.bin"), "slow")
     for i in 0..6 { fs.write(fs.join(env.root, "f{i}.txt"), "fast {i}") }
-    fake_s3.delay("big.bin", 500)
+    fake_s3.delay("big.bin", 500, "PUT")
     o = run(env)
     test.eq([o.status, o.uploaded], ["ok", 9])
     # concurrency is 2. In fixed batches only the slow file's batch-mate can

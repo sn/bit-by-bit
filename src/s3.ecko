@@ -210,14 +210,21 @@ export fn put_object(c, key, body, meta, sha256 = null) {
 
 fn meta_of(headers) = reduce(keys(headers), fn(acc, k) if starts_with(k, META_PREFIX) { set(acc, k[len(META_PREFIX)..], headers[k]) } else { acc }, {})
 
-## User metadata for `key` ({name: value}, x-amz-meta-bbb- prefix removed), or
-## null when the object does not exist.
-export fn head_object(c, key) {
+## Metadata and content length for `key`, or null when it does not exist.
+## Metadata has the x-amz-meta-bbb- prefix removed.
+export fn head_object_info(c, key) {
     resp = try { request(c, "HEAD", key, {}) } catch (e) {
         if get(e, "kind") == "s3_not_found" { return null }
         error(e)
     }
-    meta_of(resp.headers)
+    { meta: meta_of(resp.headers), size: int(get(resp.headers, "content-length") ?? "0") }
+}
+
+## User metadata for `key` ({name: value}, x-amz-meta-bbb- prefix removed), or
+## null when the object does not exist.
+export fn head_object(c, key) {
+    info = head_object_info(c, key)
+    if info == null { null } else { info.meta }
 }
 
 ## Download `key` as { meta, body: byte stream } without buffering it.
