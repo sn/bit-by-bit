@@ -115,6 +115,8 @@ test.case("under_any", fn() {
     test.ok(scanner.under_any("/a/b/c", ["/a/b"]), "inside")
     test.ok(scanner.under_any("/a/b", ["/a/b"]), "equal")
     test.ok(not scanner.under_any("/a/bc", ["/a/b"]), "sibling prefix")
+    test.ok(scanner.under_any("/a/b", ["/"]), "the filesystem root contains every absolute path")
+    test.ok(not scanner.under_any("relative", ["/"]), "the filesystem root does not contain relative paths")
 })
 
 # The scanner matches excludes with one precompiled regex (fs.match compiles

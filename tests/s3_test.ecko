@@ -59,7 +59,9 @@ test.case("head returns metadata or null", fn() {
     fake_s3.reset()
     s3.put_object(c, "k", bytes("hi"), { sha256: "abc", mtime: "123" })
     test.eq(s3.head_object(c, "k"), { sha256: "abc", mtime: "123" })
+    test.eq(s3.head_object_info(c, "k"), { meta: { sha256: "abc", mtime: "123" }, size: 2 })
     test.eq(s3.head_object(c, "missing"), null)
+    test.eq(s3.head_object_info(c, "missing"), null)
 })
 
 test.case("copy keeps metadata, delete is idempotent", fn() {

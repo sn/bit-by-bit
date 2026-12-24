@@ -94,6 +94,25 @@ test.case("rebuild_state also takes the newest folder list from the bucket", fn(
     test.eq(map(want, fn(d) d.path), [env.root, env.root + "/empty"])
 })
 
+test.case("rebuild_state refuses to overlap a run of the same job", fn() {
+    env = setup()
+    go(env)
+    before = state.index(env.db, "home")
+    lp = runner.job_lock_path(env.cfg, env.job)
+    fs.write(lp, "1")
+    test.err(fn() runner.rebuild_state(env.cfg, env.job, env.db), "in progress")
+    fs.remove(lp)
+    test.eq(state.index(env.db, "home"), before)
+})
+
+test.case("rebuild_state includes files for a job rooted at slash", fn() {
+    env = setup()
+    fake_s3.put_raw("pc/data/a.txt", bytes("alpha"), { "bbb-mtime": "123", "bbb-sha256": "hash" })
+    job = set(env.job, "paths", ["/"])
+    test.eq(runner.rebuild_state(env.cfg, job, env.db), 1)
+    test.eq(get(state.index(env.db, "home"), "/data/a.txt").size, 5)
+})
+
 test.case("rebuild_state reads object metadata several at a time", fn() {
     env = setup()
     for i in 0..6 { fs.write(fs.join(env.root, "f{i}.txt"), "file {i}") }

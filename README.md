@@ -4,11 +4,12 @@ Incremental backups of a Linux machine to S3-compatible object storage (AWS S3,
 Google Cloud Storage, Cloudflare R2, Backblaze B2, MinIO, Wasabi), run as a
 systemd service. Written in [Ecko](https://ecko.sh).
 
-Each file you back up becomes one plain object in your bucket, at its own path.
-You can browse the backup with any S3 tool and download a file without
-bit-by-bit. The daemon uploads only what changed, keeps old copies for as long
-as you choose, checks every week that the backup is still all there, and
-shows how each job is doing on a small status page.
+Each file you back up becomes one object in your bucket, at its own path.
+Unless you enable client-side encryption, you can browse the backup with any
+S3 tool and download a file without bit-by-bit. The daemon uploads only what
+changed, keeps old copies for as long as you choose, checks every week that
+the backup is still all there, and shows how each job is doing on a small
+status page.
 
 ![The dashboard: two backup jobs, one part-way through a run with a progress bar and one whose last run had problems, each with its source, destination, schedule and when its backup was last checked, its last good backup, last and next run, and recent runs](.github/dashboard.png)
 
@@ -25,9 +26,6 @@ bit-by-bit suits you if:
 
 Look elsewhere (restic, Borg or Kopia, for example) if you need:
 
-- **encryption before upload.** Files are stored as they are on disk. They're
-  encrypted at rest by the provider (on by default) and in transit by HTTPS,
-  but anyone who can read the bucket can read your files;
 - **deduplication or compression.** A changed file is uploaded whole, and two
   copies of a file are stored twice;
 - **macOS or Windows,** or a machine without systemd.
@@ -40,6 +38,9 @@ It's pre-1.0, so the config format and bucket layout may still change.
   file whose size and modification time haven't changed is not read again. A
   change of mode or owner alone updates the object's metadata without
   uploading the file.
+- **Encrypts file contents when asked.** One global key stored only in the
+  local config encrypts every regular file before upload. Restore and
+  verification decrypt transparently.
 - **Keeps old copies.** Before a remote file is overwritten or deleted, the
   old copy is moved under `_versions/`. You can restore the whole job as it
   was at any moment within `keep_versions_days` (30 by default).
@@ -226,6 +227,46 @@ like `64MiB`.
 | `follow_symlinks` | `false` | Back up what links point to, instead of the links. |
 | `verify` | `{ "every": "7d", "sample": 10 }` | How often the backup is checked (at least `1h`), and how many files to download and check each time (`0` to `10000`). `false` turns checking off. |
 
+### Client-side encryption
+
+Add the top-level `encryption` setting to encrypt every regular file in every
+job before it leaves the machine. Encryption is all or nothing: per-job
+overrides are not accepted.
+
+```json
+"encryption": {
+  "key": "PASTE_A_64_CHARACTER_HEX_KEY",
+  "enabled": true
+}
+```
+
+Generate one 32-byte key with:
+
+```bash
+openssl rand -hex 32
+```
+
+Keep the config readable only by root (`chmod 600`). The key is redacted from
+logs. **If you change or lose it, objects encrypted with it cannot be
+decrypted. There is no key history or recovery mechanism.**
+
+Files are encrypted in authenticated chunks with ChaCha20-Poly1305. Wrong keys
+and altered ciphertext are detected during restore and verification. Large
+files use authenticated encryption within each multipart segment. Upload
+retries use a temporary ciphertext file, so a whole file is never buffered in
+memory; restore and verification decrypt directly from the download stream.
+
+- **Only regular file contents are encrypted.** Paths, approximate sizes,
+  modes, owners, folder lists and symlink targets remain visible in the
+  bucket. Ordinary S3 tools download ciphertext for encrypted files; use
+  `bit-by-bit restore` to get plaintext.
+- **Enabling encryption or changing the key uploads every current file again.**
+  Disabling with `"enabled": false` uploads current files without encryption
+  but retains the key for restoring older encrypted copies. Removing the key
+  makes those copies unreadable.
+- Provider-side encryption at rest and HTTPS remain independent settings and
+  apply to encrypted and unencrypted objects alike.
+
 ### Destinations
 
 | Key | Default | Meaning |
@@ -250,6 +291,7 @@ like `64MiB`.
 | `multipart_part_size` | `16MiB` | The size of each part, from `5MiB` to `5GiB`. It grows by itself for a file that would need more than 10,000 parts. |
 | `retry` | `{ "attempts": 5, "base_delay": "2s", "max_delay": "5m" }` | How often a failed request is retried, with the wait doubling between tries. |
 | `dashboard` | off | `{ "listen": "127.0.0.1:8484" }` turns on the [dashboard](#dashboard). |
+| `encryption` | none | `{ "key": "<64 hex characters>", "enabled": true }` encrypts every regular file in every job. `enabled: false` turns new encryption off while retaining the key for old copies. |
 
 ### How settings behave
 
@@ -284,11 +326,12 @@ like `64MiB`.
   older than `verify.every`, the daemon lists the bucket once. It checks that
   every backed-up file is there at its size, and that the folder list is. It
   then downloads `verify.sample` files picked at random, up to 256 MiB each,
-  and checks them against their SHA-256. Anything missing or wrong is dropped
-  from the state database, so the next run uploads it again if it's still on
-  the machine. A check that finds problems makes `/healthz` unhealthy until a
-  later check passes. Run `bit-by-bit verify <job>` after the next run to
-  clear it sooner. The listing costs one request per 1,000 objects.
+   and checks them against their SHA-256. Anything missing or wrong is marked
+   for re-upload, so the next run uploads it again if it's still on the machine.
+   The marker keeps later checks failing until that repair succeeds. A check
+   that finds problems makes `/healthz` unhealthy until a later check passes.
+   Run `bit-by-bit verify <job>` after the next run to clear it sooner. The
+   listing costs one request per 1,000 objects.
 - **Problems** are files that couldn't be backed up, such as one that vanished
   during the scan or changed during its upload. They make the run `partial`
   rather than `failed`, and the next run tries those files again. A run
@@ -412,8 +455,8 @@ there is left as it is unless you pass `--overwrite`. Jobs backed up before
 0.10 have no folder list until their next run. Until then, restored folders
 get default permissions.
 
-**Without bit-by-bit,** the backup is still a tree of ordinary objects, so
-any S3 tool can download it. For example,
+**Without bit-by-bit,** an unencrypted backup is still a tree of ordinary
+objects, so any S3 tool can download it. For example,
 `aws s3 cp --recursive s3://BUCKET/laptop/home/home/me/Documents ./Documents`
 gets the current copies, without their modes and owners.
 
@@ -505,7 +548,10 @@ Lists are pruned with the versions, except the newest one from before the
 cutoff, which is still in force there. Renaming a job starts a new list.
 
 Objects carry `x-amz-meta-bbb-sha256`, `-mtime`, `-mode`, `-owner` and
-`-run`. Symlinks are stored as empty objects with `x-amz-meta-bbb-symlink`.
+`-run`. Encrypted objects also carry `-encrypted`, `-key_id`, `-parts` and
+`-plaintext_size`; their `bbb-sha256` remains the plaintext fingerprint, and
+`--rebuild-state` records both plaintext and ciphertext sizes. Symlinks are
+stored as empty objects with `x-amz-meta-bbb-symlink`.
 
 `bbb-sha256` is the content's SHA-256. A file uploaded in parts (at least
 `multipart_threshold`) is hashed whole and by part in one read, and each part

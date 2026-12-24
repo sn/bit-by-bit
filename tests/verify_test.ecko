@@ -58,8 +58,13 @@ test.case("a missing object is a problem, and the next run uploads it again", fn
     fake_s3.delete_raw(key(env, "a.txt"))
     v = check(env, 0)
     test.eq([v.status, v.problems, v.repaired], ["failed", [env.root + "/a.txt: missing from the bucket"], 1])
-    test.ok(not has(state.index(env.db, "home"), env.root + "/a.txt"), "out of the index")
-    test.eq(go(env).uploaded, 1)
+    test.ok(has(state.index(env.db, "home"), env.root + "/a.txt"), "retained so another check cannot pass early")
+    test.eq(state.repair_paths(env.db, "home"), [env.root + "/a.txt"])
+    again = check(env, 0)
+    test.eq([again.status, again.problems], ["failed", [env.root + "/a.txt: missing from the bucket"]])
+    o = go(env)
+    test.eq([o.uploaded, o.replaced], [0, 1])
+    test.eq(state.repair_paths(env.db, "home"), [])
     test.eq(fake_s3.object(key(env, "a.txt")).body, bytes("alpha"))
     test.eq(check(env, 10).status, "ok")
 })
@@ -86,6 +91,15 @@ test.case("a sampled file whose content changed in the bucket is a problem", fn(
     test.eq(fake_s3.object(key(env, "a.txt")).body, bytes("alpha"))
 })
 
+test.case("verification includes files for a job rooted at slash", fn() {
+    env = setup()
+    fake_s3.put_raw("pc/data/a.txt", bytes("alpha"), {})
+    state.put_file(env.db, "home", { path: "/data/a.txt", size: 5, mtime: 0, sha256: "hash", kind: "file" })
+    job = set(env.job, "paths", ["/"])
+    v = runner.verify_job(env.cfg, job, env.db, { sample: 0, should_stop: fn() false })
+    test.eq([v.status, v.checked, v.extra], ["ok", 1, 0])
+})
+
 test.case("objects the index doesn't know are counted, not problems", fn() {
     env = setup()
     go(env)
@@ -100,7 +114,10 @@ test.case("a missing folder list is a problem, and the next run uploads it again
     for k in folder_list_keys() { fake_s3.delete_raw(k) }
     v = check(env, 0)
     test.eq([v.status, v.problems], ["failed", ["the folder list is missing from the bucket"]])
+    test.eq(state.repair_paths(env.db, "home"), [""])
+    test.eq(check(env, 0).status, "failed", "still missing until the next backup")
     go(env)
+    test.eq(state.repair_paths(env.db, "home"), [])
     test.eq(len(folder_list_keys()), 1)
     test.eq(check(env, 0).status, "ok")
 })

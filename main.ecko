@@ -50,7 +50,13 @@ fn cmd_check_config(a) {
 
 fn cmd_run(a) {
     cfg = load_or_exit(args.flag(a, "config", args.DEFAULT_CONFIG))
-    jobs = if len(a.positional) == 0 { cfg.jobs } else { map(a.positional, fn(n) find_job(cfg, n)) }
+
+    jobs = if len(a.positional) == 0 {
+        cfg.jobs
+    } else {
+        map(a.positional, fn(n) find_job(cfg, n))
+    }
+
     unless fs.exists(cfg.state_dir) { fs.mkdir(cfg.state_dir) }
     db = state.open(cfg.state_dir)
     if args.flag(a, "rebuild-state", false) {
@@ -99,7 +105,7 @@ fn cmd_verify(a) {
         for p in v.problems { print("  problem: " + p) }
         hidden = v.problem_count - len(v.problems)
         if hidden > 0 { print("  ... and {hidden} more problems (only the first {len(v.problems)} are kept)") }
-        if v.repaired > 0 { print("  removed {v.repaired} from the index: the next run uploads them again if they're still here") }
+        if v.repaired > 0 { print("  marked {v.repaired} item(s) for re-upload: the next run repairs them if they're still here") }
         if v.extra > 0 { print("  {v.extra} object(s) in the bucket aren't in the index yet; the next run sorts them out") }
         unless v.status == "ok" { worst = 1 }
     }

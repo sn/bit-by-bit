@@ -1,0 +1,154 @@
+import std.test
+import std.fs
+import std.os
+import std.time
+import std.hash
+import "../src/config.ecko"
+import "../src/s3.ecko"
+import "../src/state.ecko"
+import "../src/runner.ecko"
+import "../src/restore.ecko"
+import "../testkit/fake_s3.ecko"
+
+port = fake_s3.start()
+let CLIENT = s3.client(fake_s3.dest(port), fake_s3.creds(), fake_s3.fast_retry())
+let KEY1 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+let KEY2 = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+let BIG = bytes("0123456789abcdef" * 1000)
+
+os.set_env("BBB_FAKE_ACCESS_KEY_ID", fake_s3.ACCESS_KEY)
+os.set_env("BBB_FAKE_SECRET_ACCESS_KEY", fake_s3.SECRET_KEY)
+
+fn with_key(job, key, enabled) = set(job, "encryption", { enabled: enabled, key: secret(key), key_id: hash.sha256(key)[..16] })
+
+fn setup(enabled = true) {
+    fake_s3.reset()
+    root = fs.join(fs.temp_dir(), "src")
+    fs.mkdir(root)
+    fs.write(root + "/a.txt", "alpha")
+    fs.write(root + "/big.bin", BIG)
+    state_dir = fs.join(fs.temp_dir(), "state")
+    raw = {
+        state_dir: state_dir,
+        concurrency: 2,
+        multipart_threshold: 1000,
+        multipart_part_size: "5MiB",
+        encryption: { key: KEY1, enabled: enabled },
+        destinations: { fake: {
+            provider: "s3", endpoint: "http://127.0.0.1:{port}", region: "us-east-1",
+            bucket: fake_s3.BUCKET, path_style: true, allow_insecure: true, server_side_encryption: false,
+        } },
+        jobs: [{ name: "home", destination: "fake", prefix: "pc", paths: [root], schedule: { every: "1h" } }],
+        retry: { attempts: 2, base_delay: "1ms", max_delay: "5ms" },
+    }
+    validated = config.validate(raw)
+    test.eq(validated.errors, [])
+    cfg = merge(validated.config, { multipart_part_size: 4096 })
+    { root: root, cfg: cfg, job: cfg.jobs[0], db: state.open(state_dir) }
+}
+
+fn go(env, job) = runner.run_job(env.cfg, job, env.db, { dry_run: false, should_stop: fn() false })
+fn key(env, name) = "pc" + env.root + "/" + name
+fn remote(env, name) = fake_s3.object(key(env, name))
+
+fn restore_at(env, job, at = null) {
+    to = fs.join(fs.temp_dir(), "out")
+    result = restore.restore(CLIENT, job, { to: to, at_ms: at, overwrite: false, oldest_ms: 0, concurrency: 2, chown: false })
+    { result: result, root: to + env.root }
+}
+
+test.case("encrypted small and multipart files restore and verify", fn() {
+    env = setup()
+    o = go(env, env.job)
+    test.eq([o.status, o.uploaded], ["ok", 2])
+    small = remote(env, "a.txt")
+    test.ok(small.body != bytes("alpha"), "small object is ciphertext")
+    test.eq(small.meta["bbb-plaintext_size"], "5")
+    test.eq(small.meta["bbb-sha256"], hash.sha256("alpha"))
+    test.eq(small.meta["bbb-parts"], "1")
+    big = remote(env, "big.bin")
+    test.ok(big.body != BIG, "multipart object is ciphertext")
+    test.eq(big.meta["bbb-parts"], "4")
+    test.ok(len(big.body) > len(BIG), "ciphertext includes authenticated frames")
+
+    row = state.index(env.db, "home")[env.root + "/big.bin"]
+    test.eq(row.size, len(BIG))
+    test.eq(state.remote_sizes(env.db, "home")[row.path].remote_size, len(big.body))
+    restored = restore_at(env, env.job)
+    test.eq([restored.result.restored, restored.result.failed], [2, []])
+    test.eq(fs.read(restored.root + "/a.txt"), "alpha")
+    test.eq(fs.read_bytes(restored.root + "/big.bin"), BIG)
+    v = runner.verify_job(env.cfg, env.job, env.db, { sample: 10, should_stop: fn() false })
+    test.eq([v.status, v.sampled], ["ok", 2])
+})
+
+test.case("a damaged ciphertext fails verification and is uploaded again", fn() {
+    env = setup()
+    go(env, env.job)
+    original = remote(env, "big.bin")
+    damaged = original.body[..100] + bytes("X") + original.body[101..]
+    fake_s3.put_raw(key(env, "big.bin"), damaged, original.meta)
+    opts = { sample: 10, should_stop: fn() false }
+    v = runner.verify_job(env.cfg, env.job, env.db, opts)
+    test.eq(v.status, "failed")
+    test.ok(contains(v.problems[0], "big.bin"), string(v.problems))
+    test.eq(state.repair_paths(env.db, "home"), [env.root + "/big.bin"])
+    o = go(env, env.job)
+    test.eq([o.status, o.replaced], ["ok", 1])
+    test.eq(runner.verify_job(env.cfg, env.job, env.db, opts).status, "ok")
+    restored = restore_at(env, env.job)
+    test.eq(fs.read_bytes(restored.root + "/big.bin"), BIG)
+
+    # Ciphertext size is checked independently of plaintext size.
+    current = remote(env, "big.bin")
+    fake_s3.put_raw(key(env, "big.bin"), current.body + bytes("x"), current.meta)
+    test.eq(runner.verify_job(env.cfg, env.job, env.db, { sample: 0, should_stop: fn() false }).status, "failed")
+})
+
+test.case("enabling, changing and disabling a key re-uploads current files", fn() {
+    env = setup(false)
+    test.eq(go(env, env.job).uploaded, 2)
+    test.eq(remote(env, "a.txt").body, bytes("alpha"))
+
+    encrypted = with_key(env.job, KEY1, true)
+    test.eq(go(env, encrypted).uploaded, 2)
+    test.ok(remote(env, "a.txt").body != bytes("alpha"), "enabling encryption re-uploads")
+
+    changed = with_key(env.job, KEY2, true)
+    test.eq(go(env, changed).uploaded, 2)
+    test.eq(remote(env, "a.txt").meta["bbb-key_id"], hash.sha256(KEY2)[..16])
+    test.eq(restore_at(env, changed).result.failed, [])
+
+    at = time.now()
+    disabled = with_key(env.job, KEY2, false)
+    test.eq(go(env, disabled).uploaded, 2)
+    test.eq(remote(env, "a.txt").body, bytes("alpha"))
+    # Disabling does not remove the key: older encrypted copies still restore.
+    old = restore_at(env, disabled, at)
+    test.eq(old.result.failed, [])
+    test.eq(fs.read(old.root + "/a.txt"), "alpha")
+})
+
+test.case("rebuild keeps plaintext and ciphertext sizes", fn() {
+    env = setup()
+    go(env, env.job)
+    before = state.index(env.db, "home")
+    sizes = state.remote_sizes(env.db, "home")
+    state.replace_index(env.db, "home", [])
+    test.eq(runner.rebuild_state(env.cfg, env.job, env.db), 2)
+    test.eq(state.index(env.db, "home"), before)
+    test.eq(state.remote_sizes(env.db, "home"), sizes)
+    test.eq(go(env, env.job).uploaded, 0)
+})
+
+test.case("an encrypted restore without a key fails cleanly", fn() {
+    env = setup()
+    go(env, env.job)
+    no_key = set(env.job, "encryption", null)
+    result = restore_at(env, no_key)
+    test.eq(result.result.restored, 0)
+    test.eq(len(result.result.failed), 2)
+    test.ok(contains(result.result.failed[0], "has no encryption key"), string(result.result.failed))
+})
+
+fake_s3.stop()

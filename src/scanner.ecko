@@ -196,4 +196,4 @@ fn root_link(path) {
 }
 
 ## True when `path` is one of `dirs` or inside one of them.
-export fn under_any(path, dirs) = any(dirs, fn(d) path == d or starts_with(path, d + "/"))
+export fn under_any(path, dirs) = any(dirs, fn(d) if d == "/" { starts_with(path, "/") } else { path == d or starts_with(path, d + "/") })

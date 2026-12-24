@@ -266,7 +266,36 @@ test.case("a restore never writes through a symlink already in --to", fn() {
     test.ok(any(r.failed, fn(f) contains(f, "is a symlink")), string(r.failed))
 })
 
-test.case("a failed download leaves no .bbb-partial file behind", fn() {
+test.case("restore never touches an existing partial-looking file or symlink", fn() {
+    env = setup()
+    history(env)
+    o = opts({ path: env.root + "/a.txt" })
+    fs.mkdir(o.to + env.root)
+    existing = o.to + env.root + "/a.txt.bbb-partial"
+    fs.write(existing, "existing user data")
+    r = restore.restore(CLIENT, env.job, o)
+    test.eq([r.restored, r.failed], [1, []])
+    test.eq(fs.read(existing), "existing user data")
+    test.eq(read_out(o, env, "a.txt"), "v2")
+
+    # A partial-looking symlink is not a restore-owned temporary file either.
+    o2 = opts({ path: env.root + "/a.txt", to: fs.join(fs.temp_dir(), "out-link-partial") })
+    fs.mkdir(o2.to + env.root)
+    fs.symlink(existing, o2.to + env.root + "/a.txt.bbb-partial")
+    r2 = restore.restore(CLIENT, env.job, o2)
+    test.eq([r2.restored, r2.failed], [1, []])
+    test.eq(fs.read(existing), "existing user data")
+    test.eq(fs.readlink(o2.to + env.root + "/a.txt.bbb-partial"), existing)
+})
+
+test.case("a job rooted at slash selects its files", fn() {
+    env = setup()
+    fake_s3.put_raw("pc/data/a.txt", bytes("alpha"), {})
+    items = restore.select(CLIENT, set(env.job, "paths", ["/"]), {})
+    test.eq(map(items, fn(i) i.path), ["/data/a.txt"])
+})
+
+test.case("a failed download leaves no temporary file behind", fn() {
     env = setup()
     fs.write(fs.join(env.root, "a.txt"), "v1")
     run_at(env, T0)
@@ -275,7 +304,8 @@ test.case("a failed download leaves no .bbb-partial file behind", fn() {
     fs.mkdir(o.to + env.root + "/a.txt/inside")
     r = restore.restore(CLIENT, env.job, o)
     test.eq(len(r.failed), 1)
-    test.ok(not fs.exists(o.to + env.root + "/a.txt.bbb-partial"), "partial removed")
+    leftovers = filter(fs.list_dir(o.to + env.root), fn(n) starts_with(n, "a.txt.bbb-partial-"))
+    test.eq(leftovers, [])
 })
 
 test.case("a file uploaded in parts restores and is verified by its part hashes", fn() {

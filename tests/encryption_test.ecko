@@ -1,0 +1,66 @@
+import std.test
+import std.fs
+import std.hash
+import std.io
+import "../src/encryption.ecko"
+import "../src/digest.ecko"
+
+let HEX = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+let FORMAT = "chacha20poly1305-1"
+
+fn job() = { name: "t", encryption: { enabled: true, key: secret(HEX), key_id: hash.sha256(HEX)[..16] } }
+fn meta(j, sha, parts) = { encrypted: FORMAT, key_id: j.encryption.key_id, parts: string(parts), sha256: sha }
+
+fn decrypt(path, j, m) {
+    input = fs.open(path)
+    output = fs.join(fs.temp_dir(), "plain")
+    out = fs.open(output, "w")
+    try { encryption.decrypt_stream(input, out, j, m) } finally {
+        io.close(input)
+        io.close(out)
+    }
+    fs.read_bytes(output)
+}
+
+test.case("chunked encryption round-trips binary content", fn() {
+    body = bytes("0123456789abcdef" * 70000)
+    path = fs.join(fs.temp_dir(), "source")
+    fs.write(path, body)
+    sha = hash.sha256(body)
+    enc = encryption.encrypt_range(path, 0, len(body), sha, sha, 1, 1, job())
+    test.ok(enc.size > len(body), "framing and authentication add overhead")
+    test.ok(fs.read_bytes(enc.path) != body, "ciphertext is not plaintext")
+    test.eq(decrypt(enc.path, job(), meta(job(), sha, 1)), body)
+    test.err(fn() decrypt(enc.path, job(), set(meta(job(), sha, 1), "key_id", "different")), "needs key")
+})
+
+test.case("encrypted multipart segments decrypt as one file", fn() {
+    body = bytes("0123456789abcdef" * 1000)
+    path = fs.join(fs.temp_dir(), "source")
+    fs.write(path, body)
+    h = digest.hashes(path, len(body), 4096)
+    mut combined = bytes("")
+    for n in range(1, len(h.parts) + 1) {
+        first = (n - 1) * 4096
+        enc = encryption.encrypt_range(path, first, min([4096, len(body) - first]), h.parts[n - 1], h.sha256, n, len(h.parts), job())
+        combined = combined + fs.read_bytes(enc.path)
+    }
+    path2 = fs.join(fs.temp_dir(), "combined")
+    fs.write(path2, combined)
+    test.eq(decrypt(path2, job(), meta(job(), h.sha256, len(h.parts))), body)
+
+    bad = combined[..100] + bytes("X") + combined[101..]
+    fs.write(path2, bad)
+    test.err(fn() decrypt(path2, job(), meta(job(), h.sha256, len(h.parts))), "")
+})
+
+test.case("encryption detects a plaintext change and handles empty files", fn() {
+    path = fs.join(fs.temp_dir(), "source")
+    fs.write(path, "changed")
+    test.err(fn() encryption.encrypt_range(path, 0, 7, hash.sha256("original"), hash.sha256("original"), 1, 1, job()), "changed")
+
+    fs.write(path, "")
+    sha = hash.sha256("")
+    enc = encryption.encrypt_range(path, 0, 0, sha, sha, 1, 1, job())
+    test.eq(decrypt(enc.path, job(), meta(job(), sha, 1)), bytes(""))
+})
